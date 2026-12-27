@@ -1,0 +1,121 @@
+name: Snapshot clouds
+
+on:
+  schedule:
+    - cron: '0 */3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: snapshot-clouds
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Download latest 2K cloud map
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 5 -o /tmp/clouds.jpg \
+            https://clouds.matteason.co.uk/images/2048x1024/clouds.jpg
+          size=$(stat -c%s /tmp/clouds.jpg)
+          echo "Downloaded $size bytes"
+          if [ "$size" -le 50000 ]; then
+            echo "::error::clouds.jpg is too small ($size bytes); refusing to archive it."
+            exit 1
+          fi
+          if ! file /tmp/clouds.jpg | grep -q 'JPEG image data'; then
+            echo "::error::clouds.jpg is not a valid JPEG."
+            file /tmp/clouds.jpg
+            exit 1
+          fi
+
+      - name: Archive frame if changed, prune, rebuild index
+        id: archive
+        run: |
+          set -euo pipefail
+          new_hash=$(sha256sum /tmp/clouds.jpg | awk '{print $1}')
+          old_hash=""
+          if [ -f latest_hash.txt ]; then
+            old_hash=$(tr -d '[:space:]' < latest_hash.txt)
+          fi
+          if [ "$new_hash" = "$old_hash" ]; then
+            echo "Cloud map unchanged ($new_hash); nothing to commit."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          mkdir -p frames
+          stamp=$(date -u +%Y%m%d_%H%M)
+          cp /tmp/clouds.jpg "frames/${stamp}.jpg"
+          printf '%s\n' "$new_hash" > latest_hash.txt
+
+          python3 - <<'PY'
+          import json, os, re
+          from datetime import datetime, timedelta, timezone
+
+          now = datetime.now(timezone.utc)
+          cutoff = now - timedelta(days=30)
+          pat = re.compile(r"^(\d{8}_\d{4})\.jpg$")
+
+          frames = []
+          for name in os.listdir("frames"):
+              m = pat.match(name)
+              if not m:
+                  continue
+              t = datetime.strptime(m.group(1), "%Y%m%d_%H%M").replace(tzinfo=timezone.utc)
+              frames.append((t, name))
+
+          frames.sort()
+          keep = []
+          for t, name in frames:
+              if t < cutoff:
+                  os.remove(os.path.join("frames", name))
+                  print("Pruned (older than 30 days):", name)
+              else:
+                  keep.append((t, name))
+
+          # Keep at most the 240 newest frames.
+          if len(keep) > 240:
+              for t, name in keep[:-240]:
+                  os.remove(os.path.join("frames", name))
+                  print("Pruned (over 240 frames):", name)
+              keep = keep[-240:]
+
+          index = {
+              "updatedUtc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "count": len(keep),
+              "frames": [
+                  {"t": t.strftime("%Y-%m-%dT%H:%M:%SZ"), "url": "frames/" + name}
+                  for t, name in keep
+              ],
+          }
+          with open("index.json", "w", encoding="utf-8") as f:
+              json.dump(index, f, indent=2)
+              f.write("\n")
+          print("index.json frames:", len(keep))
+          PY
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Commit and push
+        if: steps.archive.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add frames latest_hash.txt index.json
+          if git diff --cached --quiet; then
+            echo "Nothing staged."
+            exit 0
+          fi
+          git commit -m "Archive 2K cloud frame $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push origin HEAD:main
