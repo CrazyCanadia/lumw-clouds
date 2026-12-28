@@ -209,6 +209,149 @@ def speed_stats(arrays):
     return float(jet.max()), float(sfc.max()), float(jet.mean()), float(sfc.mean())
 
 
+ARCHIVE_DIR = "wind"
+INDEX_PATH = "wind_index.json"
+KEEP_DAYS = 30
+
+
+def cycle_name(cycle):
+    return cycle.strftime("%Y%m%d_%H00.json")
+
+
+def cycle_stamp(cycle):
+    return cycle.strftime("%Y-%m-%dT%H:00:00Z")
+
+
+def write_json(path, payload, compact=True):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        if compact:
+            json.dump(payload, f, separators=(",", ":"))
+        else:
+            json.dump(payload, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def archive_payload(payload):
+    stamp = payload.get("t")
+    if not stamp:
+        return
+    try:
+        cycle = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except Exception:
+        return
+    os.makedirs(ARCHIVE_DIR, exist_ok=True)
+    path = os.path.join(ARCHIVE_DIR, cycle_name(cycle))
+    if os.path.exists(path) and os.path.getsize(path) > 1000:
+        return
+    write_json(path, payload, compact=True)
+    print("archived", path)
+
+
+def load_latest_payload(path):
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def fetch_cycle_payload(cycle, errors):
+    stamp = cycle_stamp(cycle)
+    messages = None
+    source = None
+    try:
+        messages = fetch_s3_messages(cycle)
+        source = "AWS Open Data"
+    except Exception as exc:
+        errors.append(f"S3 {stamp}: {exc}")
+        try:
+            messages = fetch_nomads_messages(cycle)
+            source = "NOMADS"
+        except Exception as exc2:
+            errors.append(f"NOMADS {stamp}: {exc2}")
+            return None, None
+    try:
+        payload, arrays = build(messages, cycle)
+    except Exception as exc:
+        errors.append(f"decode {stamp}: {exc}")
+        return None, None
+    jet_max, sfc_max, jet_mean, sfc_mean = speed_stats(arrays)
+    if jet_max < 20 or sfc_max < 5:
+        errors.append(f"implausible speeds at {stamp}: jet {jet_max:.1f} sfc {sfc_max:.1f}")
+        return None, None
+    return payload, (source, jet_max, sfc_max, jet_mean, sfc_mean)
+
+
+def six_hourly_cycles(days, now=None):
+    now = now or datetime.now(timezone.utc)
+    # Newest published-looking cycle first is not required; return chronological.
+    hour = (now.hour // 6) * 6
+    latest = now.replace(minute=0, second=0, microsecond=0, hour=hour)
+    start = now - timedelta(days=days)
+    cycles = []
+    t = latest
+    while t >= start:
+        cycles.append(t)
+        t -= timedelta(hours=6)
+    cycles.sort()
+    return cycles
+
+
+def refresh_wind_archive(days=KEEP_DAYS):
+    """Fill missing 6-hourly frames, prune older than KEEP_DAYS, rewrite wind_index.json."""
+    os.makedirs(ARCHIVE_DIR, exist_ok=True)
+    errors = []
+    wanted = six_hourly_cycles(days)
+    fetched = 0
+    now = datetime.now(timezone.utc)
+    for cycle in wanted:
+        path = os.path.join(ARCHIVE_DIR, cycle_name(cycle))
+        if os.path.exists(path) and os.path.getsize(path) > 1000:
+            continue
+        # Analysis usually appears about 3.5 hours after the cycle. Don't stall on a cycle that is not out yet.
+        if cycle > now - timedelta(hours=3):
+            continue
+        payload, _meta = fetch_cycle_payload(cycle, errors)
+        if payload is None:
+            continue
+        write_json(path, payload, compact=True)
+        fetched += 1
+        print("archived", path)
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=KEEP_DAYS)
+    frames = []
+    for name in sorted(os.listdir(ARCHIVE_DIR)):
+        if not name.endswith(".json") or len(name) < 13:
+            continue
+        try:
+            t = datetime.strptime(name[:13], "%Y%m%d_%H%M").replace(tzinfo=timezone.utc)
+        except Exception:
+            continue
+        if t < cutoff:
+            os.remove(os.path.join(ARCHIVE_DIR, name))
+            print("pruned", name)
+            continue
+        frames.append((t, name))
+
+    index = {
+        "updatedUtc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "count": len(frames),
+        "frames": [
+            {"t": t.strftime("%Y-%m-%dT%H:%M:%SZ"), "url": "wind/" + name}
+            for t, name in frames
+        ],
+    }
+    write_json(INDEX_PATH, index, compact=False)
+    print(f"wind_index.json frames: {len(frames)} (fetched {fetched} this run)")
+    for err in errors[:8]:
+        print(" ", err)
+    return len(frames)
+
+
 def main():
     out = os.environ.get("WIND_OUT", "wind.json")
     previous = existing_time(out)
@@ -217,6 +360,13 @@ def main():
         stamp = cycle.strftime("%Y-%m-%dT%H:00:00Z")
         if previous == stamp and os.path.getsize(out) > 1000:
             print("wind.json already current:", stamp)
+            payload = load_latest_payload(out)
+            if payload:
+                archive_payload(payload)
+            try:
+                refresh_wind_archive()
+            except Exception as exc:
+                print("wind archive skipped:", exc)
             return 0
         messages = None
         source = None
@@ -240,21 +390,32 @@ def main():
         if jet_max < 20 or sfc_max < 5:
             errors.append(f"implausible speeds at {stamp}: jet {jet_max:.1f} sfc {sfc_max:.1f}")
             continue
-        tmp = out + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, separators=(",", ":"))
-            f.write(chr(10))
-        os.replace(tmp, out)
+        write_json(out, payload, compact=True)
+        archive_payload(payload)
         print(
             f"wrote {out} cycle {stamp} via {source} "
             f"bytes {os.path.getsize(out)} "
             f"jetMax {jet_max:.1f} m/s sfcMax {sfc_max:.1f} m/s "
             f"jetMean {jet_mean:.1f} sfcMean {sfc_mean:.1f}"
         )
+        try:
+            refresh_wind_archive()
+        except Exception as exc:
+            print("wind archive skipped:", exc)
         return 0
     print("wind update skipped; keeping previous wind.json" if previous else "wind update failed; no previous wind.json")
     for err in errors[:8]:
         print(" ", err)
+    payload = load_latest_payload(out)
+    if payload:
+        try:
+            archive_payload(payload)
+        except Exception as exc:
+            print("could not archive previous wind.json:", exc)
+    try:
+        refresh_wind_archive()
+    except Exception as exc:
+        print("wind archive skipped:", exc)
     # Never fail the cloud/radar workflow.
     return 0
 
