@@ -359,20 +359,40 @@ def decode_msg(data):
     return temp, alpha
 
 
+def _decode(kind, data):
+    if kind == "gibs":
+        return decode_gibs(data)
+    return decode_msg(data)
+
+
+def _candidate_times(time_iso):
+    base = datetime.strptime(time_iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    # Prefer the requested hour, then the nearest 10-minute scans if that scan is blank.
+    offsets = [0, -10, 10, -20, 20]
+    return [(base + timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ") for m in offsets]
+
+
 def composite(time_iso):
     def one(spec):
         kind, layer, sub = spec
-        url = (GIBS if kind == "gibs" else EUM).format(layer=layer, time=time_iso)
-        data = fetch(url)
-        if kind == "gibs":
-            temp, alpha = decode_gibs(data)
-        else:
-            temp, alpha = decode_msg(data)
-        weight = view_weight(sub, alpha)
-        covered = float((weight > 0.05).mean())
-        if covered < 0.08:
-            raise RuntimeError(f"{layer} coverage too small ({covered:.3f}) at {time_iso}")
-        return layer, temp, weight
+        last = None
+        for candidate in _candidate_times(time_iso):
+            url = (GIBS if kind == "gibs" else EUM).format(layer=layer, time=candidate)
+            try:
+                data = fetch(url)
+                temp, alpha = _decode(kind, data)
+            except Exception as exc:
+                last = exc
+                continue
+            weight = view_weight(sub, alpha)
+            covered = float((weight > 0.05).mean())
+            if covered < 0.08:
+                last = RuntimeError(f"{layer} coverage too small ({covered:.3f}) at {candidate}")
+                continue
+            if candidate != time_iso:
+                print(f"fallback: {layer} {time_iso} -> {candidate}")
+            return layer, temp, weight
+        raise last or RuntimeError(f"{layer} unavailable at {time_iso}")
 
     with ThreadPoolExecutor(max_workers=5) as pool:
         layers = list(pool.map(one, SOURCES))
