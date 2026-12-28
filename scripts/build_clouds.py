@@ -320,6 +320,68 @@ def view_weight(sublon, alpha, good=68.0, fade=86.0):
     return w.astype(np.float32)
 
 
+def has_dropped_swath(data):
+    """True when a GIBS geostationary scan contains a dropped-swath fill.
+
+    NASA GIBS paints missing GOES scan swaths as long, flat, near-white
+    horizontal bands. Real cold cloud tops can be bright, but they are not
+    stacked into a thick rectangular band of nearly identical white pixels.
+    """
+    im = Image.open(io.BytesIO(data)).convert("RGBA")
+    a = np.asarray(im)
+    rgb = a[..., :3].astype(np.int16)
+    alpha = a[..., 3]
+    white = (
+        (rgb[..., 0] >= 245)
+        & (rgb[..., 1] >= 245)
+        & (rgb[..., 2] >= 245)
+        & (alpha > 180)
+    )
+    rows = []
+    for y in range(white.shape[0]):
+        row = white[y]
+        best = cur = 0
+        for v in row:
+            if v:
+                cur += 1
+                if cur > best:
+                    best = cur
+            else:
+                cur = 0
+        # A swath can cross the dateline and continue on the opposite edge.
+        if row[0] and row[-1]:
+            left = 0
+            for v in row:
+                if v:
+                    left += 1
+                else:
+                    break
+            right = 0
+            for v in row[::-1]:
+                if v:
+                    right += 1
+                else:
+                    break
+            best = max(best, left + right)
+        if best >= 160:
+            rows.append(y)
+    if not rows:
+        return False
+    start = prev = rows[0]
+    groups = []
+    for y in rows[1:]:
+        if y <= prev + 2:
+            prev = y
+        else:
+            groups.append((start, prev))
+            start = prev = y
+    groups.append((start, prev))
+    for y0, y1 in groups:
+        if (y1 - y0 + 1) >= 12:
+            return True
+    return False
+
+
 def decode_gibs(data):
     im = Image.open(io.BytesIO(data)).convert("RGBA")
     a = np.asarray(im)
@@ -372,6 +434,29 @@ def _candidate_times(time_iso):
     return [(base + timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ") for m in offsets]
 
 
+
+def clear_sky_baseline(time_iso):
+    """Latitude- and season-aware clear-sky IR temperature (C).
+
+    Equatorial clear sky stays near +10 C. In the winter hemisphere the
+    baseline drops smoothly toward about -18 C at 55 degrees and about
+    -24 C at 65 degrees and poleward, so frozen clear ground is not painted
+    as cloud. The summer hemisphere keeps the warm baseline.
+    """
+    when = datetime.strptime(time_iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    day = when.timetuple().tm_yday
+    decl = 23.44 * np.sin(np.deg2rad(360.0 / 365.0 * (day - 81)))
+    winter_north = float(np.clip(-decl / 23.44, 0.0, 1.0))
+    winter_south = float(np.clip(decl / 23.44, 0.0, 1.0))
+
+    def ramp(x):
+        t = np.clip((x - 20.0) / (66.0 - 20.0), 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
+
+    drop = 34.0 * (winter_north * ramp(LAT) + winter_south * ramp(-LAT))
+    return (10.0 - drop).astype(np.float32)
+
+
 def composite(time_iso):
     def one(spec):
         kind, layer, sub = spec
@@ -380,6 +465,10 @@ def composite(time_iso):
             url = (GIBS if kind == "gibs" else EUM).format(layer=layer, time=candidate)
             try:
                 data = fetch(url)
+                if kind == "gibs" and has_dropped_swath(data):
+                    last = RuntimeError(f"{layer} dropped scan swath at {candidate}")
+                    print(f"swath: {layer} {candidate} rejected")
+                    continue
                 temp, alpha = _decode(kind, data)
             except Exception as exc:
                 last = exc
@@ -404,8 +493,9 @@ def composite(time_iso):
         den += weight
     temp = np.where(den > 1e-4, num / np.maximum(den, 1e-4), 40.0)
     cover = np.clip(den / 0.35, 0.0, 1.0)
-    cloud = np.clip((12.0 - temp) / (12.0 - (-62.0)), 0.0, 1.0)
-    cloud = np.power(cloud, 0.85) * cover
+    baseline = clear_sky_baseline(time_iso)
+    cloud = np.clip((baseline - temp) / (baseline - (-62.0)), 0.0, 1.0)
+    cloud = np.power(cloud, 1.25) * cover
     img = (np.clip(cloud, 0.0, 1.0) * 255.0).astype(np.uint8)
     # Require broad coverage across longitudes in the tropics/mid-latitudes.
     mid = cover[int(H * 0.25):int(H * 0.75)]
@@ -434,7 +524,8 @@ def main():
     for slot in slots:
         name = slot.strftime("%Y%m%d_%H%M") + ".jpg"
         path = os.path.join("frames", name)
-        if os.path.exists(path) and os.path.getsize(path) > 20000:
+        force = os.environ.get("FORCE_REBUILD", "").strip() in ("1", "true", "yes")
+        if not force and os.path.exists(path) and os.path.getsize(path) > 20000:
             print("exists:", name)
             continue
         stamp = slot.strftime("%Y-%m-%dT%H:00:00Z")

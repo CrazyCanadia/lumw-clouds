@@ -216,12 +216,19 @@ jobs:
               print("Radar unchanged; radar_index.json left as-is. frames:", len(keep))
           PY
 
+      - name: Refresh live GFS jet stream and surface wind
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet eccodes numpy
+          python3 scripts/build_wind.py
+
       - name: Commit and push if clouds or radar changed
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A frames radar latest_hash.txt latest.jpg index.json radar_index.json
+          git add -A frames radar latest_hash.txt latest.jpg index.json radar_index.json wind.json
           if git diff --cached --quiet; then
             echo "Neither frames/ nor radar/ changed; nothing to commit."
           else
