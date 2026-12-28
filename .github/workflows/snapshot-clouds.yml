@@ -4,6 +4,15 @@ on:
   schedule:
     - cron: '0 * * * *'
   workflow_dispatch:
+    inputs:
+      backfill_hours:
+        description: Hours of hourly global cloud frames to fill (missing slots only)
+        default: "72"
+        required: false
+      radar_backfill_days:
+        description: Days of 30-minute NASA GIBS IMERG radar to fill (missing slots only, max 30)
+        default: "30"
+        required: false
 
 permissions:
   contents: write
@@ -15,48 +24,25 @@ concurrency:
 jobs:
   snapshot:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - name: Check out main
         uses: actions/checkout@v4
         with:
           ref: main
 
-      - name: Archive 2K cloud map if changed
+      - name: Archive hourly global 2K satellite clouds
         id: clouds
         continue-on-error: true
+        env:
+          BACKFILL_HOURS: ${{ github.event_name == 'workflow_dispatch' && inputs.backfill_hours || '6' }}
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 --retry-delay 5 -o /tmp/clouds.jpg \
-            https://clouds.matteason.co.uk/images/2048x1024/clouds.jpg
-          size=$(stat -c%s /tmp/clouds.jpg)
-          echo "Downloaded $size bytes"
-          if [ "$size" -le 50000 ]; then
-            echo "::error::clouds.jpg is too small ($size bytes); refusing to archive it."
-            exit 1
-          fi
-          if ! file /tmp/clouds.jpg | grep -q 'JPEG image data'; then
-            echo "::error::clouds.jpg is not a valid JPEG."
-            file /tmp/clouds.jpg
-            exit 1
-          fi
-
-          new_hash=$(sha256sum /tmp/clouds.jpg | awk '{print $1}')
-          old_hash=""
-          if [ -f latest_hash.txt ]; then
-            old_hash=$(tr -d '[:space:]' < latest_hash.txt)
-          fi
-          if [ "$new_hash" = "$old_hash" ]; then
-            echo "Cloud map unchanged ($new_hash); nothing to commit for clouds."
-            exit 0
-          fi
-
-          mkdir -p frames
-          stamp=$(date -u +%Y%m%d_%H%M)
-          cp /tmp/clouds.jpg "frames/${stamp}.jpg"
-          printf '%s\n' "$new_hash" > latest_hash.txt
+          python3 -m pip install --quiet pillow numpy
+          python3 scripts/build_clouds.py
 
           python3 - <<'PY'
-          import json, os, re
+          import json, os, re, shutil
           from datetime import datetime, timedelta, timezone
 
           now = datetime.now(timezone.utc)
@@ -67,6 +53,11 @@ jobs:
           for name in os.listdir("frames"):
               m = pat.match(name)
               if not m:
+                  continue
+              # Drop the old frozen matteason snapshot (not on an hourly slot).
+              if not name.endswith("00.jpg"):
+                  os.remove(os.path.join("frames", name))
+                  print("Removed non-hourly cloud frame:", name)
                   continue
               t = datetime.strptime(m.group(1), "%Y%m%d_%H%M").replace(tzinfo=timezone.utc)
               frames.append((t, name))
@@ -80,7 +71,6 @@ jobs:
               else:
                   keep.append((t, name))
 
-          # Keep at most the 240 newest frames.
           if len(keep) > 240:
               for t, name in keep[:-240]:
                   os.remove(os.path.join("frames", name))
@@ -98,11 +88,15 @@ jobs:
           with open("index.json", "w", encoding="utf-8") as f:
               json.dump(index, f, indent=2)
               f.write("\n")
+          if keep:
+              shutil.copyfile(os.path.join("frames", keep[-1][1]), "latest.jpg")
           print("index.json frames:", len(keep))
           PY
 
       - name: Archive 30-minute NASA GIBS IMERG radar
         id: radar
+        env:
+          RADAR_BACKFILL_DAYS: ${{ github.event_name == 'workflow_dispatch' && inputs.radar_backfill_days || '0' }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -125,7 +119,13 @@ jobs:
           # then look back across the last 12 hours of :00/:30 slots (24 slots).
           start = now - timedelta(hours=5)
           start = start.replace(minute=0 if start.minute < 30 else 30, second=0, microsecond=0)
-          slots = [start - timedelta(minutes=30 * i) for i in range(24)]
+          radar_days = int(os.environ.get("RADAR_BACKFILL_DAYS") or "0")
+          radar_days = max(0, min(radar_days, 30))
+          if radar_days > 0:
+              slots = [start - timedelta(minutes=30 * i) for i in range(radar_days * 48)]
+              print("Radar backfill days:", radar_days, "slots:", len(slots))
+          else:
+              slots = [start - timedelta(minutes=30 * i) for i in range(24)]
 
           os.makedirs("radar", exist_ok=True)
 
@@ -208,7 +208,7 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A frames radar latest_hash.txt index.json radar_index.json
+          git add -A frames radar latest_hash.txt latest.jpg index.json radar_index.json
           if git diff --cached --quiet; then
             echo "Neither frames/ nor radar/ changed; nothing to commit."
           else
