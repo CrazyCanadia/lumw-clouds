@@ -211,7 +211,7 @@ def speed_stats(arrays):
 
 ARCHIVE_DIR = "wind"
 INDEX_PATH = "wind_index.json"
-KEEP_DAYS = 30
+KEEP_DAYS = 35
 
 
 def cycle_name(cycle):

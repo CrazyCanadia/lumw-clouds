@@ -1,0 +1,58 @@
+name: Monthly archive
+
+on:
+  schedule:
+    # 04:15 UTC on the 1st of each month, after the hourly snapshot has a chance to land.
+    - cron: '15 4 1 * *'
+  workflow_dispatch:
+    inputs:
+      month:
+        description: Calendar month to archive (YYYY-MM). Leave blank for the previous month.
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lumw-monthly-archive
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Bundle previous calendar month
+        env:
+          MONTH: ${{ github.event_name == 'workflow_dispatch' && inputs.month || '' }}
+        run: |
+          set -euo pipefail
+          python3 scripts/monthly_archive.py
+          ls -lh dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive=$(ls dist/lumw-archive-*.tar.gz | head -n 1)
+          manifest=$(ls dist/lumw-archive-*-manifest.json | head -n 1)
+          month=$(basename "$archive" .tar.gz)
+          month=${month#lumw-archive-}
+          tag="archive-${month}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "$archive" "$manifest" --clobber --repo "$GITHUB_REPOSITORY"
+            echo "Updated release $tag"
+          else
+            gh release create "$tag" "$archive" "$manifest" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Light Up My World archive ${month}" \
+              --notes "Permanent monthly archive of satellite clouds, IMERG radar, and GFS wind for ${month}."
+            echo "Created release $tag"
+          fi

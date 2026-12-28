@@ -46,7 +46,7 @@ jobs:
           from datetime import datetime, timedelta, timezone
 
           now = datetime.now(timezone.utc)
-          cutoff = now - timedelta(days=30)
+          cutoff = now - timedelta(days=35)
           pat = re.compile(r"^(\d{8}_\d{4})\.jpg$")
 
           frames = []
@@ -67,15 +67,15 @@ jobs:
           for t, name in frames:
               if t < cutoff:
                   os.remove(os.path.join("frames", name))
-                  print("Pruned (older than 30 days):", name)
+                  print("Pruned (older than 35 days):", name)
               else:
                   keep.append((t, name))
 
-          if len(keep) > 240:
-              for t, name in keep[:-240]:
+          if len(keep) > 840:
+              for t, name in keep[:-840]:
                   os.remove(os.path.join("frames", name))
-                  print("Pruned (over 240 frames):", name)
-              keep = keep[-240:]
+                  print("Pruned (over 840 frames):", name)
+              keep = keep[-840:]
 
           index = {
               "updatedUtc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -171,7 +171,7 @@ jobs:
                       saved += 1
           print("New radar frames:", saved)
 
-          cutoff = now - timedelta(days=30)
+          cutoff = now - timedelta(days=35)
           pat = re.compile(r"^(\d{8}_\d{4})\.png$")
           frames = []
           for name in os.listdir("radar"):
@@ -187,17 +187,17 @@ jobs:
           for t, name in frames:
               if t < cutoff:
                   os.remove(os.path.join("radar", name))
-                  print("Pruned radar (older than 30 days):", name)
+                  print("Pruned radar (older than 35 days):", name)
                   pruned += 1
               else:
                   keep.append((t, name))
 
-          if len(keep) > 1440:
-              for t, name in keep[:-1440]:
+          if len(keep) > 1680:
+              for t, name in keep[:-1680]:
                   os.remove(os.path.join("radar", name))
-                  print("Pruned radar (over 1440 frames):", name)
+                  print("Pruned radar (over 1680 frames):", name)
                   pruned += 1
-              keep = keep[-1440:]
+              keep = keep[-1680:]
 
           if saved or pruned or not os.path.exists("radar_index.json"):
               index = {
